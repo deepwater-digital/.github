@@ -39,7 +39,7 @@ permissions:
 jobs:
   live:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
     # An explicit shell turns on pipefail, so a crashed command fails the step.
     defaults:
       run:
@@ -59,34 +59,74 @@ jobs:
       - name: Install the pinned Supabase CLI
         run: npm ci
 
+      # Each live check below is tried again before it fails. Two things make a
+      # first try fail when nothing is wrong:
+      # - A PR is brought up to date right after another PR merges. The base
+      #   branch then holds a migration the deploy is still applying, so for a
+      #   few minutes the live project really is behind the files.
+      # - Several PRs run this job at once after a merge. They share the
+      #   pooler's connections and the image registry's limits.
+      # Both pass a few minutes later. Real drift fails every try.
+      - name: Write the retry helper
+        run: |
+          cat > "$RUNNER_TEMP/retry.sh" <<'EOF'
+          # retry <what> <function>: run the function up to TRIES times, WAIT seconds apart.
+          retry() {
+            local what=$1 check=$2 attempt
+            for attempt in $(seq 1 "${TRIES:-6}"); do
+              if "$check"; then return 0; fi
+              if [ "$attempt" = "${TRIES:-6}" ]; then break; fi
+              echo "::notice::$what did not pass on try $attempt. A deploy may still be applying a merged migration. Trying again in ${WAIT:-90} seconds."
+              sleep "${WAIT:-90}"
+            done
+            echo "::error::$what failed on every try."
+            return 1
+          }
+          EOF
+
       # The CLI's JSON output is parsed strictly, so output it cannot read fails
       # the check instead of passing it.
       - name: Migration history matches the files
         env:
           CHECKS_DB_URL: ${{ secrets.CHECKS_DB_URL }}
         run: |
-          npx supabase migration list --db-url "$CHECKS_DB_URL" --output-format json --agent no > history.json
-          jq -c '.migrations[]' history.json
-          unmatched=$(jq -e '[.migrations[] | select(.local == "" or .remote == "")] | length' history.json)
-          if [ "$unmatched" != "0" ]; then
-            echo "Migration history does not match the files: $unmatched row(s) differ."
-            exit 1
-          fi
+          source "$RUNNER_TEMP/retry.sh"
+          history() {
+            npx supabase migration list --db-url "$CHECKS_DB_URL" --output-format json --agent no > history.json || return 1
+            jq -c '.migrations[]' history.json || return 1
+            local unmatched
+            unmatched=$(jq -e '[.migrations[] | select(.local == "" or .remote == "")] | length' history.json) || return 1
+            if [ "$unmatched" != "0" ]; then
+              echo "Migration history does not match the files: $unmatched row(s) differ."
+              return 1
+            fi
+          }
+          retry "The migration history check" history
 
       - name: No drift between the live schema and the files
         env:
           SCHEMAS: ${{ inputs.schemas }}
           CHECKS_DB_URL: ${{ secrets.CHECKS_DB_URL }}
         run: |
-          npx supabase db diff --db-url "$CHECKS_DB_URL" --schema "$SCHEMAS" --output-format json --agent no > drift.json
-          drift=$(jq -er '.diff | strings' drift.json)
-          if [ -n "$drift" ]; then
-            echo "The live schema has drifted from the migration files:"
-            echo "$drift"
-            exit 1
-          fi
+          source "$RUNNER_TEMP/retry.sh"
+          drift() {
+            npx supabase db diff --db-url "$CHECKS_DB_URL" --schema "$SCHEMAS" --output-format json --agent no > drift.json || return 1
+            local found
+            found=$(jq -er '.diff | strings' drift.json) || return 1
+            if [ -n "$found" ]; then
+              echo "The live schema has drifted from the migration files:"
+              echo "$found"
+              return 1
+            fi
+          }
+          retry "The schema drift check" drift
 
       - name: Security advisor shows no warnings
         env:
           CHECKS_DB_URL: ${{ secrets.CHECKS_DB_URL }}
-        run: npx supabase db advisors --db-url "$CHECKS_DB_URL" --type security --fail-on warn --agent no
+        run: |
+          source "$RUNNER_TEMP/retry.sh"
+          advisors() {
+            npx supabase db advisors --db-url "$CHECKS_DB_URL" --type security --fail-on warn --agent no
+          }
+          TRIES=3 retry "The security advisor check" advisors
