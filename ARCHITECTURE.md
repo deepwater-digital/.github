@@ -22,5 +22,6 @@
 ## Gotchas
 
 - A calling repo's required check is named `checks / checks` (the caller's job, then this job), not `checks`.
+- `db-live.yml` tries each live check again before it fails: up to 6 tries, 90 seconds apart, for the history and drift checks. A PR brought up to date right after another PR merges is compared with a base branch whose newest migration the deploy is still applying, and several PRs running the job at once share the pooler's connections. Both pass a few minutes later, and both used to show as a red check on every open PR after each merge. Real drift fails every try, so the check still catches it, about 8 minutes later.
 - `db-live.yml` cannot run on this repo's own PRs, since it needs a caller's Supabase project. Test a change by pointing a caller's branch at the change's commit SHA.
 - Callers should skip `db-live.yml` on pushes to `main`, since it would race the deploy, and on Dependabot PRs, which get no secrets. The nightly run covers both.
